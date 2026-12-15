@@ -46,6 +46,7 @@ from app.ml.dataset import SymbolData
 from app.ml.engine import SignalEngine, TickStore
 from app.ml.gate import PaperBook, Validator
 from app.ml.trainer import load_bundle, save_bundle, train_job
+from app.ml.vote import VoteGate
 from app.monitoring.logging_utils import setup_logging
 from app.state_machine import State, StateMachine
 from app.strategy.risk import exposure_allows, session_status, utc_day_start
@@ -73,7 +74,9 @@ class Bot:
         self.validator = Validator(c.min_confidence, c.min_proven_hit, c.min_evidence, c.break_even)
         self.papers = PaperBook(c.paper_min_confidence, c.entry_latency_seconds)
         self.shadow_book = PaperBook(0.0, c.entry_latency_seconds)
-        self.engine = SignalEngine(c, self.validator, self.papers)
+        self.vote_gate = VoteGate(c.min_evidence)
+        self.vote_papers = PaperBook(0.0, c.entry_latency_seconds)
+        self.engine = SignalEngine(c, self.validator, self.papers, self.vote_gate)
         self.agent = RewardAgent()
         self.client: DerivClient | None = None
         self.spacing: dict[str, float] = {}
@@ -127,6 +130,9 @@ class Bot:
                          f"predictions it never trained on) | every call >= {c.paper_min_confidence:.0%} is "
                          f"paper-scored so the proof keeps growing | retrain every {c.retrain_hours:g}h "
                          f"on {c.history_days:g} days of ticks")
+        self.logger.info(f"SIGNALS: {c.signal_mode} | feature vote trades the strongest call across all indices when "
+                         f">= {c.vote_min_agreement:.0%} of 16 feature groups agree AND such calls have proven they win "
+                         f"above break-even at the real payout")
         if hasattr(self.staking, "ladder"):
             self.logger.info(f"STAKE LADDER (after 0,1,2.. losses): {self.staking.ladder()} "
                              f"| target={c.target_profit} stop_loss={c.stop_loss} halt={c.session_halt}")
@@ -161,7 +167,8 @@ class Bot:
         self.sm.transition(State.WARMING_UP)
         bundle = load_bundle(self._bundle_path())
         if bundle is not None and set(bundle.contexts) & set(c.symbols) and \
-                time.time() - bundle.trained_at < c.retrain_hours * 3600:
+                time.time() - bundle.trained_at < c.retrain_hours * 3600 and \
+                (c.signal_mode == "model" or getattr(bundle, "vote", None) is not None):
             self._install(bundle, source="saved")
         else:
             self.logger.info("No fresh saved model -- training one now (the bot keeps collecting ticks meanwhile)")
@@ -300,10 +307,10 @@ class Bot:
         """Back-fill ticks missed while disconnected so features have no fake gaps."""
         for symbol in list(self._live):
             last = self.store.last_time(symbol)
-            if last is None:
+            if last is None or time.time() - last < 5:   # no real gap to fill
                 continue
             try:
-                t, p = await self.client.get_ticks_page(symbol, end="latest", count=5000, start=int(last) + 1)
+                t, p = await self.client.get_ticks_page(symbol, end="latest", count=5000, start=int(last))
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning(f"{symbol}: back-fill after reconnect failed ({exc!r})")
                 continue
@@ -328,6 +335,8 @@ class Bot:
         self.store.append(symbol, epoch, price)
         for rec in self.papers.on_tick(symbol, epoch, price):
             self._on_paper(rec)
+        for rec in self.vote_papers.on_tick(symbol, epoch, price):
+            self._on_vote_paper(rec)
         for rec in self.shadow_book.on_tick(symbol, epoch, price):
             self._settle_shadow(rec["key"], rec)
 
@@ -338,6 +347,13 @@ class Bot:
             self.storage.record_prediction(rec)
         except Exception as exc:  # noqa: BLE001
             self.logger.warning(f"could not store a paper prediction: {exc!r}")
+
+    def _on_vote_paper(self, rec: dict) -> None:
+        self.vote_gate.add(rec)
+        try:
+            self.storage.record_prediction(dict(rec, model_id=f"{rec['model_id']}-vote"))
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(f"could not store a vote paper prediction: {exc!r}")
 
     # ------------------------------------------------------------- training
     def _install(self, bundle, source: str) -> None:
@@ -357,6 +373,13 @@ class Bot:
             for row in t.get("calibration", []):
                 self.logger.info(f"  calibration {row['p']}: {row['n']:>6} predictions, predicted "
                                  f"{row['predicted']:.3f}, won {row['won']:.3f}")
+        vote_papers = self.storage.predictions_for(f"{bundle.model_id}-vote")
+        self.vote_gate.set_model(bundle.model_id, list(getattr(bundle, "vote_test_records", [])) + vote_papers)
+        vt = r.get("vote_test")
+        if vt:
+            self.logger.info("FEATURE VOTE TEST (data it never saw): " + " | ".join(
+                f">={v['agreement']:.0%} agree: {v['n']} calls, won {v['won'] if v['won'] is not None else '-'}"
+                for v in vt) + " | break-even ~51.3%")
         sw = r.get("stacker_weights", {})
         if sw:
             self.logger.info("STACKER weights (log-odds): " + ", ".join(f"{k} {v:+.2f}" for k, v in sw.items()))
@@ -427,14 +450,27 @@ class Bot:
                 self.eval_count += 1
                 for offer in res.paper_offers:
                     self.papers.offer(*offer)
+                for (mid, sym, unit, d, side, agree, t_dec) in res.vote_offers:   # strongest first
+                    if not any(v["symbol"] == sym for v in self.vote_papers.open.values()):
+                        self.vote_papers.track(("vote", sym), sym, unit, d, side, t_dec,
+                                               model_id=mid, p_side=agree)
                 self.last_eval = {"at": int(time.time()), "seconds": round(res.seconds, 2),
                                   "signals": {s: {"side": x.side, "hold": f"{x.duration}{x.unit}",
                                                   "p": round(x.p_side, 3)} for s, x in res.signals.items()},
                                   "best": res.table, "waiting": res.waiting}
-                for s, reason in res.waiting.items():
-                    self._log_waiting(s, reason)
-                for s, sig in sorted(res.signals.items(), key=lambda kv: -kv[1].p_side):
-                    await self._act(sig)
+                self.last_eval["vote_best"] = res.vote_best
+                if c.signal_mode in ("model", "both"):
+                    for s, reason in res.waiting.items():
+                        self._log_waiting(s, reason)
+                    for s, sig in sorted(res.signals.items(), key=lambda kv: -kv[1].p_side):
+                        await self._act(sig)
+                if c.signal_mode in ("vote", "both"):
+                    if res.vote_waiting:
+                        self._log_waiting("VOTE", res.vote_waiting)
+                    for sig in res.vote_signals:          # strongest call first, any index
+                        if self._blocked(sig.symbol) is None:
+                            await self._act(sig)
+                            break
             except Exception as exc:  # noqa: BLE001
                 self.logger.error(f"evaluation failed (non-fatal): {exc!r}")
             delay = max(0.5, c.eval_interval_seconds - (time.time() - t0))
@@ -474,7 +510,10 @@ class Bot:
     async def _trade(self, sig) -> None:
         c = self.cfg
         s, unit = sig.symbol, sig.unit
-        first = self.agent.decide(s, unit, sig.p_side, sig.duration, sig.proven_alternatives)
+        is_vote = sig.kind == "vote"
+        band_p = sig.agreement if is_vote else sig.p_side
+        first = self.agent.decide(s, unit, band_p, sig.duration, sig.proven_alternatives,
+                                  kind="vote" if is_vote else "model")
         d = first.duration
         if not first.take:
             self._next_allowed[s] = time.time() + c.quote_cooldown_seconds
@@ -489,15 +528,22 @@ class Bot:
         ask = float(proposal.get("ask_price") or stake)
         mult = payout / ask if ask > 0 else 0.0
         self.agent.observe_quote(s, unit, d, mult)
-        gate = self.validator.status(s, unit, d)
-        p_eff = min(sig.p_side, gate.hit if gate.hit is not None else sig.p_side)
+        if is_vote:
+            gate = self.vote_gate.status(c.vote_min_agreement, 1.0 / mult if mult > 0 else 1.0)
+            p_eff = gate.hit if gate.hit is not None else 0.0
+        else:
+            gate = self.validator.status(s, unit, d)
+            p_eff = min(sig.p_side, gate.hit if gate.hit is not None else sig.p_side)
         refuse = None
         if not proposal.get("id") or mult < c.min_payout_multiplier:
             refuse = f"QUOTE REFUSED: {d}{unit} pays {mult:.3f}x (< {c.min_payout_multiplier:.2f}x floor)"
+        elif is_vote and not gate.passed:
+            refuse = f"NOT PROVEN AT THIS PAYOUT ({mult:.3f}x): {gate.reason}"
         elif p_eff * mult - 1 <= 0:
-            refuse = f"NO EDGE AT THE QUOTE: proven {p_eff:.0%} x {mult:.3f}x payout does not pay"
+            refuse = f"NO EDGE AT THE QUOTE: proven {p_eff:.1%} x {mult:.3f}x payout does not pay"
         if refuse is None:
-            confirm = self.agent.decide(s, unit, sig.p_side, d, [d], multiplier=mult)
+            confirm = self.agent.decide(s, unit, band_p, d, [d], multiplier=mult,
+                                        kind="vote" if is_vote else "model")
             if not confirm.take:
                 refuse = confirm.reason
         if refuse:
@@ -523,12 +569,19 @@ class Bot:
             "direction": sig.side, "contract_type": "CALL" if sig.side == "RISE" else "PUT",
             "p_side": sig.p_side, "gate_hit": gate.hit, "gate_n": gate.n,
             "model_id": self.engine.bundle.model_id if self.engine.bundle else None,
-            "rl_context": first.context, "council_json": json.dumps({"models": sig.models, "hold": sig.horizon}),
+            "rl_context": first.context,
+            "council_json": json.dumps({"signal": sig.kind, "agreement": sig.agreement, "votes": sig.votes,
+                                        "models": sig.models, "hold": sig.horizon}),
             "opened_at": now, "expires_at": now + c.entry_latency_seconds + hold_secs,
         }
         meta = {"ctx": first.context, "d": d, "unit": unit, "stake": stake}
-        line = (f"{s} SIGNAL {sig.side} {d}{unit}: P={sig.p_side:.1%} | {gate.reason} | {first.reason} "
-                f"| payout {mult:.3f}x stake {stake}")
+        if is_vote:
+            n_for = sum(1 for v in sig.votes.values() if v == (1 if sig.side == "RISE" else -1))
+            line = (f"{s} VOTE SIGNAL {sig.side} {d}{unit}: {n_for}/{len(sig.votes)} feature groups agree "
+                    f"({sig.agreement:.0%} net) | {gate.reason} | {first.reason} | payout {mult:.3f}x stake {stake}")
+        else:
+            line = (f"{s} SIGNAL {sig.side} {d}{unit}: P={sig.p_side:.1%} | {gate.reason} | {first.reason} "
+                    f"| payout {mult:.3f}x stake {stake}")
         if shadow:
             self.storage.record_trade({**row, "shadow": 1, "contract_id": None, "balance_before": None})
             self.open_positions[row["trade_id"]] = s
@@ -711,6 +764,9 @@ class Bot:
                 "next_retrain_minutes": round(max(0, self._next_retrain - time.time()) / 60),
                 "training_now": self._training, "report": b.report},
             "gate": self.validator.summary(self.cfg.holds()),
+            "vote_rule": {"signal_mode": self.cfg.signal_mode, "min_agreement": self.cfg.vote_min_agreement,
+                          "evidence_by_agreement": self.vote_gate.table(),
+                          "strongest_now": (self.last_eval or {}).get("vote_best")},
             "reward_agent": self.agent.summary(),
             "last_evaluation": self.last_eval,
             "ticks": {s: self.store.count(s) for s in self.cfg.symbols},
@@ -738,6 +794,12 @@ class Bot:
                                  f"evidence at >=70%: " + ", ".join(
                                      f"{h} {v['n_at_70']:.0f} (won {v['hit'] if v['hit'] is not None else '-'})"
                                      for h, v in busiest))
+                vr = s["vote_rule"]
+                self.logger.info("VOTE RULE evidence (test + paper): " + " | ".join(
+                    f">={v['agreement']:.0%}: {v['n']} calls won {v['won'] if v['won'] is not None else '-'}"
+                    for v in vr["evidence_by_agreement"]) + (
+                    f" | strongest now: {vr['strongest_now']['symbol']} {vr['strongest_now']['side']} "
+                    f"{vr['strongest_now']['hold']} {vr['strongest_now']['agreement']:.0%}" if vr["strongest_now"] else ""))
                 if s["last_evaluation"]:
                     best = s["last_evaluation"].get("best", {})
                     self.logger.info("BEST CALLS NOW: " + " | ".join(
