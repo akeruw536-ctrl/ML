@@ -155,6 +155,7 @@ class Bot:
         self.agent_rebuild()
         await self._restore_open_positions()
         self._spawn(self._live_settlement_watchdog(), "live-settlement-watchdog")
+        self._spawn(self._save_ticks_loop(), "save-ticks")
         self._spawn(self._stats_loop(), "stats-logger")
 
         self.sm.transition(State.WARMING_UP)
@@ -174,45 +175,76 @@ class Bot:
     def _bundle_path(self) -> str:
         return os.path.join(self.cfg.model_dir, "bundle.pkl")
 
+    def _tick_dir(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(self.cfg.model_dir)), "ticks")
+
     async def _download_history(self, symbol: str) -> None:
-        """HISTORY_DAYS of ticks, fetched backwards in pages of 5000."""
+        """Ticks saved on the volume + whatever Deriv still serves (it keeps
+        about 24 hours of ticks), merged. Pages go backwards from now and stop
+        at the saved ticks, at HISTORY_DAYS, or when Deriv has nothing older."""
         c = self.cfg
         t_start = time.time()
         want_from = time.time() - c.history_days * 86400
+        saved_t, saved_p = TickStore.read_saved(self._tick_dir(), symbol)
+        keep_saved = saved_t >= want_from
+        saved_t, saved_p = saved_t[keep_saved], saved_p[keep_saved]
+        stop_at = max(want_from, float(saved_t[-1])) if len(saved_t) else want_from
         times: list[float] = []
         prices: list[float] = []
         end: int | str = "latest"
         pages = 0
-        while True:
+        oldest = float("inf")
+        while pages < 400:
             pages += 1
             try:
                 t, p = await self.client.get_ticks_page(symbol, end=end, count=HISTORY_PAGE)
             except Exception as exc:  # noqa: BLE001
-                self.logger.warning(f"{symbol}: history page failed ({exc!r}); keeping {len(times):,} ticks")
+                self.logger.warning(f"{symbol}: history page failed ({exc!r}); keeping what was downloaded")
                 break
-            if not t:
+            if not t or t[0] >= oldest:          # nothing older: Deriv's history ends here
                 break
-            times = t + times
-            prices = p + prices
-            if t[0] <= want_from or len(t) < 10 or pages > 2000:
+            new = [(a, b) for a, b in zip(t, p) if a < oldest]
+            times = [x[0] for x in new] + times
+            prices = [x[1] for x in new] + prices
+            oldest = t[0]
+            if oldest <= stop_at or len(t) < 10:
                 break
-            end = int(t[0]) - 1
+            end = int(oldest) - 1
             if pages % 20 == 0:
                 self.logger.info(f"{symbol}: {len(times):,} ticks downloaded "
-                                 f"({(time.time() - times[0]) / 86400:.1f} of {c.history_days:g} days)")
+                                 f"({(time.time() - oldest) / 3600:.1f}h back)")
             await asyncio.sleep(0.1)
         pend = self._pending.pop(symbol, [])
-        if pend:
-            times += [x[0] for x in pend]
-            prices += [x[1] for x in pend]
-        arr_t, arr_p = np.asarray(times), np.asarray(prices)
-        keep = arr_t >= want_from
-        self.store.load(symbol, arr_t[keep], arr_p[keep])
+        all_t = np.concatenate([saved_t, np.asarray(times, float), np.asarray([x[0] for x in pend], float)])
+        all_p = np.concatenate([saved_p, np.asarray(prices, float), np.asarray([x[1] for x in pend], float)])
+        keep = all_t >= want_from
+        self.store.load(symbol, all_t[keep], all_p[keep])
         self._live.add(symbol)
         n = self.store.count(symbol)
         span = (self.store.last_time(symbol) - self.store.t[symbol][0]) / 3600 if n else 0
-        self.logger.info(f"{symbol}: {n:,} ticks of history ({span:.1f}h, one tick every "
-                         f"{self.spacing.get(symbol, 0):g}s) in {time.time() - t_start:.0f}s")
+        gap = ""
+        if len(saved_t) and len(times) and times[0] > saved_t[-1] + 5 * self.spacing.get(symbol, 2.0):
+            gap = f" | note: {(times[0] - saved_t[-1]) / 3600:.1f}h gap between saved and downloaded ticks"
+        self.logger.info(f"{symbol}: {n:,} ticks of history ({span:.1f}h: {len(saved_t):,} saved + "
+                         f"{len(times):,} downloaded, one tick every {self.spacing.get(symbol, 0):g}s) "
+                         f"in {time.time() - t_start:.0f}s{gap}")
+
+    async def _save_ticks_loop(self):
+        """Every 10 minutes (and at shutdown) the tick history goes to disk, so
+        training can use up to HISTORY_DAYS even though Deriv serves ~24h."""
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=600)
+            except asyncio.TimeoutError:
+                pass
+            await self._save_ticks()
+
+    async def _save_ticks(self):
+        try:
+            for s in list(self._live):
+                await asyncio.to_thread(self.store.save, self._tick_dir(), s)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(f"saving tick history failed (non-fatal): {exc!r}")
 
     def agent_rebuild(self) -> None:
         rows = self.storage.settled_for_agent()
@@ -727,8 +759,9 @@ class Bot:
         await self._stop.wait()
 
     async def shutdown(self):
-        self.logger.info("Shutdown requested -- closing cleanly")
+        self.logger.info("Shutdown requested -- saving tick history and closing cleanly")
         self._stop.set()
+        await self._save_ticks()
         for task in list(self._background):
             task.cancel()
         if self._pool is not None:
