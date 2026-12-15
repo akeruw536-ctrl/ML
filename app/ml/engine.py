@@ -74,6 +74,28 @@ class TickStore:
             lo = min(lo, max(0, n - last)) if since is not None else max(0, n - last)
         return t[lo:], p[lo:]
 
+    def save(self, directory: str, symbol: str) -> None:
+        """Persist one index's ticks (to the Railway volume) so history outlives
+        restarts and grows beyond what Deriv serves (about 24 hours)."""
+        import os
+        os.makedirs(directory, exist_ok=True)
+        t, p = self.arrays(symbol)
+        tmp = os.path.join(directory, f"{symbol}.tmp.npz")
+        np.savez(tmp, t=t, p=p)
+        os.replace(tmp, os.path.join(directory, f"{symbol}.npz"))
+
+    @staticmethod
+    def read_saved(directory: str, symbol: str):
+        import os
+        path = os.path.join(directory, f"{symbol}.npz")
+        if not os.path.exists(path):
+            return np.zeros(0), np.zeros(0)
+        try:
+            with np.load(path) as z:
+                return z["t"].astype(float), z["p"].astype(float)
+        except Exception:  # noqa: BLE001 -- a damaged file is ignored, not fatal
+            return np.zeros(0), np.zeros(0)
+
     def count(self, symbol: str) -> int:
         return self.n.get(symbol, 0)
 
