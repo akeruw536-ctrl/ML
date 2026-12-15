@@ -39,7 +39,10 @@ def band(p: float) -> str:
     return "p70-75"
 
 
-def context_key(symbol: str, unit: str, p: float) -> str:
+def context_key(symbol: str, unit: str, p: float, kind: str = "model") -> str:
+    if kind == "vote":
+        a = "a90+" if p >= 0.9 else ("a80-90" if p >= 0.8 else "a<80")
+        return f"vote|{symbol}|{'ticks' if unit == 't' else 'minutes'}|{a}"
     return f"{symbol}|{'ticks' if unit == 't' else 'minutes'}|{band(p)}"
 
 
@@ -85,8 +88,8 @@ class RewardAgent:
         return (w + 1) / (w + l + 2) * self.typical_payout(symbol, unit, d) - 1.0
 
     def decide(self, symbol: str, unit: str, p_side: float, best_d: int, proven: List[int],
-               multiplier: Optional[float] = None) -> AgentDecision:
-        ctx = context_key(symbol, unit, p_side)
+               multiplier: Optional[float] = None, kind: str = "model") -> AgentDecision:
+        ctx = context_key(symbol, unit, p_side, kind)
         d = best_d
         reason = f"AGENT KEEPS {d}{unit}"
         base = self._proven_value(ctx, symbol, unit, d)

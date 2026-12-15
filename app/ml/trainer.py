@@ -34,6 +34,7 @@ from app.ml.features import (
     horizon_features, horizon_name,
 )
 from app.ml.models import BaseModel, Prep, all_base_models
+from app.ml.vote import FeatureVote
 
 STACK_HFEATS = ["h_mom_match", "h_persist", "h_vr", "h_ou_pull", "h_cycle", "h_drift_z", "h_garch_path"]
 
@@ -91,6 +92,8 @@ class Bundle:
     report: dict = field(default_factory=dict)
     test_records: List[dict] = field(default_factory=list)
     latency: float = 1.0
+    vote: Optional[FeatureVote] = None
+    vote_test_records: List[dict] = field(default_factory=list)
 
     # ----------------------------------------------------------- live use
     def predict(self, blocks: Dict[str, FeatureBlock]) -> pd.DataFrame:
@@ -112,6 +115,13 @@ class Bundle:
             out[f"m_{m.name}"] = P[:, j]
         for c in ("h_mom_match", "h_persist", "h_ou_pull", "h_cycle", "h_drift_z"):
             out[c] = H[c].to_numpy()
+        vote = getattr(self, "vote", None)
+        if vote is not None:
+            side, agree, votes = vote.vote(rows.X, rows.hk)
+            out["vote_side"] = side
+            out["vote_agree"] = agree
+            for g, v in votes.items():
+                out[f"v_{g}"] = v
         return out
 
     def _base(self, rows: Rows, blocks) -> np.ndarray:
@@ -214,6 +224,10 @@ def train_bundle(data: List[SymbolData], stride: float = 15.0, latency: float = 
 
     bundle = Bundle(uuid.uuid4().hex[:10], time.time(), {s.symbol: s.ctx for s in sets}, prep, kept,
                     stacker, tie, latency=latency)
+    try:
+        bundle.vote = FeatureVote().fit(R_tr.X, R_tr.y, R_tr.hk)
+    except Exception as exc:  # noqa: BLE001
+        log(f"  feature vote: FAILED ({exc!r}) -- vote rule off for this model")
     # ---------------------------------------------------------- honest test
     report = {"models": report_models, "rows": {"train": int(len(R_tr.y)), "calib": int(len(R_ca.y)),
                                                  "test": int(len(R_te.y))}}
@@ -234,10 +248,51 @@ def train_bundle(data: List[SymbolData], stride: float = 15.0, latency: float = 
         tr_ = report["test"]
         log(f"  TEST (never seen): {tr_['n']:,} predictions | accuracy {tr_['accuracy']:.3f} "
             f"| at >=70%: {tr_['n_70']} predictions, won {tr_['hit_70'] if tr_['hit_70'] is not None else '-'}")
+    if bundle.vote is not None and len(R_te.y):
+        vside, vagree, _ = bundle.vote.vote(R_te.X, R_te.hk)
+        spacing = {sym: c.spacing for sym, c in bundle.contexts.items()}
+        keep = independent_vote_calls(R_te, vside, vagree, spacing)
+        for i in keep:
+            bundle.vote_test_records.append({
+                "symbol": str(R_te.symbol[i]), "unit": HORIZONS[R_te.hk[i]][0], "duration": HORIZONS[R_te.hk[i]][1],
+                "side": "RISE" if vside[i] > 0 else "FALL", "p_side": float(vagree[i]),
+                "won": bool(R_te.yside[i] == vside[i]), "t": float(R_te.t[i]), "source": "test"})
+        vt = []
+        for a_min in (0.375, 0.5, 0.625, 0.75, 0.875):
+            ks = [i for i in independent_vote_calls(R_te, vside, vagree, spacing, a_min)]
+            vt.append({"agreement": a_min, "n": len(ks),
+                       "won": round(float(np.mean(R_te.yside[ks] == vside[ks])), 4) if ks else None})
+        report["vote_test"] = vt
+        report["vote_groups"] = {f"{g}|{u}": round(r, 4) for (g, u), r in bundle.vote.corr.items()}
+        log("  FEATURE VOTE on TEST: " + " | ".join(
+            f">={v['agreement']:.0%}: {v['n']} calls won {v['won'] if v['won'] is not None else '-'}" for v in vt))
     report["stacker_weights"] = {k: round(float(v), 3) for k, v in stacker.coef.items()}
     report["seconds"] = round(time.time() - t_start, 1)
     bundle.report = report
     return bundle
+
+
+def independent_vote_calls(R: Rows, vside, vagree, spacing: Dict[str, float], a_min: float = 0.0) -> List[int]:
+    """The vote rule's calls as it would actually take them: per index, at each
+    decision moment only the strongest hold (holds of one index at one moment
+    are near-copies of each other), and the next call only after the previous
+    one has expired. These are independent results -- the only honest evidence."""
+    out: List[int] = []
+    ok = np.flatnonzero((np.asarray(vside) != 0) & (np.asarray(vagree) >= a_min - 1e-9))
+    if len(ok) == 0:
+        return out
+    df = pd.DataFrame({"i": ok, "s": R.symbol[ok], "t": R.t[ok], "a": np.asarray(vagree)[ok]})
+    df = df.sort_values(["s", "t", "a"], ascending=[True, True, False]).drop_duplicates(["s", "t"])
+    for sym, g in df.groupby("s"):
+        free_at = -1e18
+        for i, t in zip(g["i"].to_numpy(), g["t"].to_numpy()):
+            if t < free_at:
+                continue
+            u, d = HORIZONS[int(R.hk[i])]
+            hold = d * spacing.get(sym, 1.0) if u == "t" else 60.0 * d
+            free_at = t + hold + 2.0
+            out.append(int(i))
+    return sorted(out)
 
 
 def _ll(p, y):

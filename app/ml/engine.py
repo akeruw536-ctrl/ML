@@ -117,6 +117,9 @@ class Signal:
     horizon: Dict[str, float]
     t: float
     price: float
+    kind: str = "model"            # "model" | "vote"
+    agreement: Optional[float] = None
+    votes: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -124,15 +127,20 @@ class EvalResult:
     signals: Dict[str, Signal] = field(default_factory=dict)
     waiting: Dict[str, str] = field(default_factory=dict)
     paper_offers: List[tuple] = field(default_factory=list)   # applied on the event loop
+    vote_offers: List[tuple] = field(default_factory=list)
+    vote_signals: List[Signal] = field(default_factory=list)  # strongest first, all indices
+    vote_waiting: Optional[str] = None
+    vote_best: Optional[dict] = None
     seconds: float = 0.0
     table: Dict[str, dict] = field(default_factory=dict)   # symbol -> best hold summary
 
 
 class SignalEngine:
-    def __init__(self, cfg, validator: Validator, papers: PaperBook):
+    def __init__(self, cfg, validator: Validator, papers: PaperBook, vote_gate=None):
         self.cfg = cfg
         self.validator = validator
         self.papers = papers
+        self.vote_gate = vote_gate
         self.bundle = None
         self.cross = CrossIndex()
 
@@ -219,5 +227,61 @@ class SignalEngine:
                 s, side, unit, d, p_side, gs, alts,
                 {c[2:]: round(float(r[c]) if side == "RISE" else 1 - float(r[c]), 3) for c in model_cols},
                 {c: round(float(r[c]), 3) for c in hcols}, t_dec, price)
+        if "vote_agree" in pred.columns:
+            self._votes(pred, blocks, holds, payout, res)
         res.seconds = time.time() - t0
         return res
+
+    def _votes(self, pred, blocks, holds, payout, res: EvalResult) -> None:
+        """Feature vote: paper-score every call at >= VOTE_MIN_AGREEMENT; offer
+        the strongest calls across ALL indices and holds, strongest first, once
+        the rule has proven it wins above break-even."""
+        a_min = self.cfg.vote_min_agreement
+        vcols = [c for c in pred.columns if c.startswith("v_")]
+        rows = []
+        for _, r in pred.iterrows():
+            unit, d = r["unit"], int(r["duration"])
+            if (unit, d) not in holds or r["vote_side"] == 0:
+                continue
+            rows.append(r)
+        if not rows:
+            res.vote_waiting = "no hold has any feature agreement"
+            return
+        rows.sort(key=lambda r: (-r["vote_agree"], -max(r["p_rise"], r["p_fall"])))
+        best = rows[0]
+        res.vote_best = {"symbol": best["symbol"], "side": "RISE" if best["vote_side"] > 0 else "FALL",
+                         "hold": f"{int(best['duration'])}{best['unit']}", "agreement": round(float(best["vote_agree"]), 3)}
+        for r in rows:
+            if r["vote_agree"] < a_min:
+                break
+            side = "RISE" if r["vote_side"] > 0 else "FALL"
+            b = blocks[r["symbol"]]
+            res.vote_offers.append((self.bundle.model_id, r["symbol"], r["unit"], int(r["duration"]), side,
+                                    float(r["vote_agree"]), float(b.t[0])))
+        if best["vote_agree"] < a_min:
+            res.vote_waiting = (f"strongest call {res.vote_best['symbol']} {res.vote_best['side']} "
+                                f"{res.vote_best['hold']} has {best['vote_agree']:.0%} of feature groups agreeing "
+                                f"(needs {a_min:.0%})")
+            return
+        if self.vote_gate is None:
+            return
+        for r in rows:
+            if r["vote_agree"] < a_min:
+                break
+            s, unit, d = r["symbol"], r["unit"], int(r["duration"])
+            be = 1.0 / max(payout(s, unit, d), 1.01)
+            gs = self.vote_gate.status(a_min, be)
+            if not gs.passed:
+                res.vote_waiting = (f"strongest call {res.vote_best['symbol']} {res.vote_best['side']} "
+                                    f"{res.vote_best['hold']} at {best['vote_agree']:.0%} agreement, but NOT PROVEN: "
+                                    f"{gs.reason}")
+                return
+            side = "RISE" if r["vote_side"] > 0 else "FALL"
+            b = blocks[s]
+            p_model = float(r["p_rise"] if side == "RISE" else r["p_fall"])
+            res.vote_signals.append(Signal(
+                s, side, unit, d, float(gs.hit), gs, [d], {"model_p": round(p_model, 3)},
+                {c: round(float(r[c]), 3) for c in pred.columns if c.startswith("h_")},
+                float(b.t[0]), float(np.exp(b.aux["lp_full"][b.idx[0]])),
+                kind="vote", agreement=float(r["vote_agree"]),
+                votes={c[2:]: float(r[c]) for c in vcols}))
