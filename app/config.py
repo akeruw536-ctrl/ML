@@ -11,6 +11,12 @@ import re
 from dataclasses import dataclass, field
 from typing import List
 
+try:  # on a PC, settings can live in a .env file next to run.py (Railway uses real env vars)
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+except ImportError:
+    pass
+
 
 def _env_bool(name: str, default: bool) -> bool:
     val = os.getenv(name)
@@ -47,14 +53,18 @@ class StakingConfig:
     mode: str = field(default_factory=lambda: os.getenv("STAKING_MODE", "xml_martingale"))
     # [XML] First Stake = 1
     first_stake: float = field(default_factory=lambda: float(os.getenv("FIRST_STAKE", "1.0")))
-    minimum_stake: float = field(default_factory=lambda: float(os.getenv("STAKING_MINIMUM_STAKE", "0.35")))  # [ADDED] hard ceiling applied AFTER the ladder. The XML had none: with
+    minimum_stake: float = field(default_factory=lambda: float(os.getenv("STAKING_MINIMUM_STAKE", "0.35")))
+    # [ADDED] hard ceiling applied AFTER the ladder. The XML had none: with
     # first stake 1 / factor 1.5 / level 5 its top rung is 97.66. Set this to
     # 100 to reproduce the XML exactly.
-    maximum_stake: float = field(default_factory=lambda: float(os.getenv("STAKING_MAXIMUM_STAKE", "25.0")))  # [XML] Martingale Factor = 1.5: each loss does Stake += Stake * factor,
+    maximum_stake: float = field(default_factory=lambda: float(os.getenv("STAKING_MAXIMUM_STAKE", "25.0")))
+    # [XML] Martingale Factor = 1.5: each loss does Stake += Stake * factor,
     # i.e. the stake is multiplied by (1 + factor) = 2.5.
-    martingale_factor: float = field(default_factory=lambda: float(os.getenv("MARTINGALE_FACTOR", "1.5")))  # [XML] Martingale Level = 5: escalate through the first 5 losses, then
+    martingale_factor: float = field(default_factory=lambda: float(os.getenv("MARTINGALE_FACTOR", "1.5")))
+    # [XML] Martingale Level = 5: escalate through the first 5 losses, then
     # drop back to the first stake until a win resets the streak.
-    martingale_level: int = field(default_factory=lambda: int(os.getenv("MARTINGALE_LEVEL", "5")))  # [XML] Do Martingale After = 1: start escalating from the 1st loss.
+    martingale_level: int = field(default_factory=lambda: int(os.getenv("MARTINGALE_LEVEL", "5")))
+    # [XML] Do Martingale After = 1: start escalating from the 1st loss.
     martingale_start: int = field(default_factory=lambda: int(os.getenv("MARTINGALE_START", "1")))
 @dataclass
 class Config:
@@ -85,16 +95,28 @@ class Config:
     # --- the signal layer ---
     # THE trading rule: the calibrated probability of the chosen side must be
     # at least this, AND proven (see gate.py)
-    min_confidence: float = field(default_factory=lambda: float(os.getenv("MIN_CONFIDENCE", "0.70")))  # predictions at >= MIN_CONFIDENCE must have won at least this often ...
-    min_proven_hit: float = field(default_factory=lambda: float(os.getenv("MIN_PROVEN_HIT", "0.70")))  # ... over at least this many scored predictions
-    min_evidence: int = field(default_factory=lambda: int(os.getenv("MIN_EVIDENCE", "30")))  # ... and the cautious (90% lower-bound) win rate must beat this
-    break_even: float = field(default_factory=lambda: float(os.getenv("BREAK_EVEN", "0.53")))  # paper-trade every prediction at or above this (the gate's evidence; 0.6 also
+    min_confidence: float = field(default_factory=lambda: float(os.getenv("MIN_CONFIDENCE", "0.70")))
+    # predictions at >= MIN_CONFIDENCE must have won at least this often ...
+    min_proven_hit: float = field(default_factory=lambda: float(os.getenv("MIN_PROVEN_HIT", "0.70")))
+    # ... over at least this many scored predictions
+    min_evidence: int = field(default_factory=lambda: int(os.getenv("MIN_EVIDENCE", "30")))
+    # ... and the cautious (90% lower-bound) win rate must beat this
+    break_even: float = field(default_factory=lambda: float(os.getenv("BREAK_EVEN", "0.53")))
+    # paper-trade every prediction at or above this (the gate's evidence; 0.6 also
     # shows how well 60-70% calls do)
-    paper_min_confidence: float = field(default_factory=lambda: float(os.getenv("PAPER_MIN_CONFIDENCE", "0.60")))  # seconds between evaluations of every index
-    eval_interval_seconds: float = field(default_factory=lambda: float(os.getenv("EVAL_INTERVAL_SECONDS", "5")))  # --- training ---
+    paper_min_confidence: float = field(default_factory=lambda: float(os.getenv("PAPER_MIN_CONFIDENCE", "0.60")))
+    # which signals may open trades: "model" (calibrated probability + 70% gate),
+    # "vote" (feature vote: the strongest call across all indices), or "both"
+    signal_mode: str = field(default_factory=lambda: os.getenv("SIGNAL_MODE", "both").strip().lower())
+    # feature vote: share of the 16 feature groups that must agree on the side
+    vote_min_agreement: float = field(default_factory=lambda: float(os.getenv("VOTE_MIN_AGREEMENT", "0.75")))
+    # seconds between evaluations of every index
+    eval_interval_seconds: float = field(default_factory=lambda: float(os.getenv("EVAL_INTERVAL_SECONDS", "5")))
+    # --- training ---
     history_days: float = field(default_factory=lambda: float(os.getenv("HISTORY_DAYS", "3")))
     retrain_hours: float = field(default_factory=lambda: float(os.getenv("RETRAIN_HOURS", "6")))
-    train_stride_seconds: float = field(default_factory=lambda: float(os.getenv("TRAIN_STRIDE_SECONDS", "15")))  # seconds from decision to purchase: labels assume the entry tick is the
+    train_stride_seconds: float = field(default_factory=lambda: float(os.getenv("TRAIN_STRIDE_SECONDS", "15")))
+    # seconds from decision to purchase: labels assume the entry tick is the
     # first tick after this delay, as it is live
     entry_latency_seconds: float = field(default_factory=lambda: float(os.getenv("ENTRY_LATENCY_SECONDS", "1.0")))
     use_deep_models: bool = field(default_factory=lambda: _env_bool("USE_DEEP_MODELS", True))
@@ -102,9 +124,12 @@ class Config:
 
     # --- quote sanity ---
     # never buy a quote paying less than this multiple of the stake
-    min_payout_multiplier: float = field(default_factory=lambda: float(os.getenv("MIN_PAYOUT_MULTIPLIER", "1.5")))  # after a decision whose quote was refused, wait this long on that index
-    quote_cooldown_seconds: float = field(default_factory=lambda: float(os.getenv("QUOTE_COOLDOWN_SECONDS", "30")))  # rest after every settled trade (0 = no rest)
-    trade_cooldown_seconds: float = field(default_factory=lambda: float(os.getenv("TRADE_COOLDOWN_SECONDS", "0")))  # --- session limits (UTC day, restart-safe, from the journal) ---
+    min_payout_multiplier: float = field(default_factory=lambda: float(os.getenv("MIN_PAYOUT_MULTIPLIER", "1.5")))
+    # after a decision whose quote was refused, wait this long on that index
+    quote_cooldown_seconds: float = field(default_factory=lambda: float(os.getenv("QUOTE_COOLDOWN_SECONDS", "30")))
+    # rest after every settled trade (0 = no rest)
+    trade_cooldown_seconds: float = field(default_factory=lambda: float(os.getenv("TRADE_COOLDOWN_SECONDS", "0")))
+    # --- session limits (UTC day, restart-safe, from the journal) ---
     target_profit: float = field(default_factory=lambda: float(os.getenv("TARGET_PROFIT", "62")))
     stop_loss: float = field(default_factory=lambda: float(os.getenv("STOP_LOSS", "200")))
     session_halt: bool = field(default_factory=lambda: _env_bool("SESSION_HALT", True))
@@ -112,8 +137,10 @@ class Config:
     # --- risk rails ---
     max_concurrent_contracts: int = field(default_factory=lambda: int(os.getenv("MAX_CONCURRENT_CONTRACTS", "1")))
     max_concurrent_per_symbol: int = 1
-    max_daily_exposure: float = field(default_factory=lambda: float(os.getenv("MAX_DAILY_EXPOSURE", "0")))  # 0 = no cap
-    caution_cooldown_seconds: int = field(default_factory=lambda: int(os.getenv("CAUTION_COOLDOWN_SECONDS", "120")))  # --- execution ---
+    max_daily_exposure: float = field(default_factory=lambda: float(os.getenv("MAX_DAILY_EXPOSURE", "0")))
+    # 0 = no cap
+    caution_cooldown_seconds: int = field(default_factory=lambda: int(os.getenv("CAUTION_COOLDOWN_SECONDS", "120")))
+    # --- execution ---
     # true = decide, log and settle against the real market, but never buy
     shadow_mode: bool = field(default_factory=lambda: _env_bool("SHADOW_MODE", True))
     scan_interval_seconds: float = field(default_factory=lambda: float(os.getenv("SCAN_INTERVAL_SECONDS", "10")))
@@ -146,6 +173,10 @@ class Config:
             problems.append("No durations: set TICK_DURATIONS and/or MINUTE_DURATIONS.")
         if not 0.5 < self.min_confidence < 1.0:
             problems.append("MIN_CONFIDENCE must be between 0.5 and 1 (e.g. 0.70).")
+        if self.signal_mode not in ("model", "vote", "both"):
+            problems.append("SIGNAL_MODE must be model, vote or both.")
+        if not 0.0 < self.vote_min_agreement <= 1.0:
+            problems.append("VOTE_MIN_AGREEMENT must be between 0 and 1 (e.g. 0.75).")
         if self.min_evidence < 10:
             problems.append("MIN_EVIDENCE must be at least 10.")
         if not 0.5 <= self.history_days <= 30:
