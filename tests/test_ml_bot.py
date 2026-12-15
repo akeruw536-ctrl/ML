@@ -140,7 +140,10 @@ def test_planted_pattern_is_proven_and_traded_on_ticks(planted):
     trades = bot.storage.recent_trades(200)
     assert trades, bot.last_eval
     for t in trades:
-        assert t["p_side"] >= 0.70 and t["gate_hit"] >= 0.70
+        if '"signal": "model"' in t["council_json"]:
+            assert t["p_side"] >= 0.70 and t["gate_hit"] >= 0.70          # model rule: proven 70%
+        else:
+            assert t["gate_hit"] > 1 / t["payout_multiplier"]              # vote rule: proven above break-even
         assert t["duration_unit"] in ("t", "m") and 1 <= t["duration"] <= 10
         assert t["contract_type"] == ("CALL" if t["direction"] == "RISE" else "PUT")
     assert any(p[3] == "t" for p in fake.proposals)
@@ -176,3 +179,71 @@ def test_saved_model_reloads_with_deep_networks(tmp_path):
     p1, p2 = b.predict({"1HZ50V": blk}), b2.predict({"1HZ50V": blk})
     assert np.allclose(p1["p_rise"], p2["p_rise"])
     assert len(p1) == 20
+
+
+class LimitedHistoryClient(FakeClient):
+    """Like Deriv today: only the last ~24h of ticks; asking further back
+    returns the oldest page again."""
+    def __init__(self, data, live_from, keep_seconds=24 * 3600):
+        super().__init__(data, live_from)
+        self.keep_seconds = keep_seconds
+        self.pages = 0
+
+    async def get_ticks_page(self, symbol, end="latest", count=5000, start=None):
+        self.pages += 1
+        t, p = self.data[symbol]
+        hi = self.live_from[symbol]
+        floor = int(np.searchsorted(t, t[hi - 1] - self.keep_seconds))
+        if end != "latest":
+            hi = min(hi, int(np.searchsorted(t, float(end), side="right")))
+        if hi - count < floor:
+            hi = min(floor + count, self.live_from[symbol])
+        lo = max(floor, hi - count)
+        return list(t[lo:hi]), list(p[lo:hi])
+
+
+def test_history_stops_at_deriv_limit_then_grows_from_saved_ticks(monkeypatch, tmp_path):
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "ml.db"))
+    monkeypatch.setenv("MODEL_DIR", str(tmp_path / "models"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("SYMBOLS", "1HZ50V")
+    monkeypatch.setenv("HISTORY_DAYS", "3")
+    import run
+    now = time.time()
+    n = 40 * 3600
+    t, p = synth_ticks(n, 1.0, seed=3, start=now - n)
+    data = {"1HZ50V": (t, p)}
+    # day 1: Deriv serves 24h; the bot must stop instead of re-reading the same page
+    fake = LimitedHistoryClient(data, {"1HZ50V": n - 6 * 3600})
+    bot = run.Bot()
+    bot.client = fake
+    bot.spacing["1HZ50V"] = 1.0
+    asyncio.run(bot._download_history("1HZ50V"))
+    first = bot.store.count("1HZ50V")
+    assert 24 * 3600 - 60 <= first <= 24 * 3600 + 60
+    assert fake.pages <= 20
+    asyncio.run(bot._save_ticks())
+    # six hours later, after a restart: saved 24h + 6 new hours = 30h, not 24h
+    fake2 = LimitedHistoryClient(data, {"1HZ50V": n})
+    bot2 = run.Bot()
+    bot2.client = fake2
+    bot2.spacing["1HZ50V"] = 1.0
+    asyncio.run(bot2._download_history("1HZ50V"))
+    tt, _ = bot2.store.arrays("1HZ50V")
+    assert (tt[-1] - tt[0]) / 3600 > 29.5
+    assert np.all(np.diff(tt) > 0)
+    assert fake2.pages <= 6
+
+
+def test_vote_rule_trades_the_strongest_call_once_proven(monkeypatch):
+    monkeypatch.setenv("SIGNAL_MODE", "vote")
+    monkeypatch.setenv("VOTE_MIN_AGREEMENT", "0.5")
+    bot, fake = _run(monkeypatch, ar=0.85, steps=200)
+    assert bot.engine.bundle.vote is not None
+    assert bot.engine.bundle.report["vote_test"]
+    trades = bot.storage.recent_trades(200)
+    assert trades, (bot.vote_gate.table(), bot.last_eval.get("vote_best"))
+    for t in trades:
+        assert '"signal": "vote"' in t["council_json"]
+        assert t["rl_context"].startswith("vote|")
+    assert bot.storage.predictions_for(bot.engine.bundle.model_id + "-vote")
